@@ -10,6 +10,9 @@ const {
   REST,
   Routes,
   SlashCommandBuilder,
+  ActionRowBuilder,
+  ButtonBuilder,
+  ButtonStyle,
 } = require('discord.js');
 const {
   joinVoiceChannel,
@@ -51,8 +54,11 @@ try {
   process.exit(1);
 }
 
-if (YTDLP_COOKIES) {
-  YTDLP_BASE_ARGS = [...YTDLP_BASE_ARGS, '--cookies', YTDLP_COOKIES];
+const COOKIES_FILE = require('path').join(__dirname, 'cookies.txt');
+const cookieSource = YTDLP_COOKIES || (require('fs').existsSync(COOKIES_FILE) ? COOKIES_FILE : '');
+if (cookieSource) {
+  YTDLP_BASE_ARGS = [...YTDLP_BASE_ARGS, '--cookies', cookieSource];
+  console.log('✅ yt-dlp: تم تفعيل ملف الكوكيز');
 }
 
 if (!TOKEN || TOKEN === 'PUT_YOUR_TOKEN_HERE') {
@@ -213,7 +219,7 @@ function tryYtdlpStream(url, clientName) {
 }
 
 // نبدأ بالعملاء الأكثر ثباتاً في Termux ثم نحتفظ بالناجح
-const YT_CLIENTS = ['visionos', 'android_vr', 'tv', 'mweb', 'web_safari', 'ios', 'default'];
+const YT_CLIENTS = ['android_vr', 'tv', 'mweb', 'web_safari', 'ios', 'default'];
 let preferredClient = null;
 
 /** يشغّل yt-dlp ويُرجع تيار الصوت بعد وصول أول بيانات (أو يفشل برسالة واضحة) */
@@ -437,7 +443,10 @@ async function playNext(state) {
     state.player.play(resource);
 
     state.textChannel
-      ?.send(`🎵 يعمل الآن: **${cut(next.title, 150)}** — *${cut(next.artist, 60)}* 🎧\nطلبها: ${next.requestedBy}`)
+      ?.send({
+        content: `🎵 يعمل الآن: **${cut(next.title, 150)}** — *${cut(next.artist, 60)}* 🎧\nطلبها: ${next.requestedBy}`,
+        components: buildControlRows(),
+      })
       .catch(() => {});
   } catch (err) {
     console.error('stream error:', err.message);
@@ -770,7 +779,82 @@ client.on('messageCreate', async (msg) => {
 });
 
 // ───────────────────────── استقبال أوامر Slash (/) ─────────────────────────
+// ───────────────────────── لوحة التحكم (أزرار) ─────────────────────────
+function buildControlRows() {
+  const btn = (id, label, style) => new ButtonBuilder().setCustomId(`ctl:${id}`).setLabel(label).setStyle(style);
+  return [
+    new ActionRowBuilder().addComponents(
+      btn('toggle', '⏯ تشغيل / إيقاف', ButtonStyle.Primary),
+      btn('skip', '⏭ تخطي', ButtonStyle.Secondary),
+      btn('stop', '⏹ إيقاف', ButtonStyle.Danger),
+    ),
+    new ActionRowBuilder().addComponents(
+      btn('loop', '🔁 تكرار', ButtonStyle.Secondary),
+      btn('shuffle', '🔀 خلط', ButtonStyle.Secondary),
+      btn('queue', '📜 القائمة', ButtonStyle.Secondary),
+    ),
+  ];
+}
+
+async function handleControlButton(interaction) {
+  const action = interaction.customId.slice(4);
+  const reply = (content) => interaction.reply({ content, ephemeral: true }).catch(() => {});
+
+  const state = interaction.guild ? states.get(interaction.guild.id) : null;
+  if (!state || !state.current) return reply('لا توجد موسيقى تعمل الآن.');
+
+  const vc = interaction.member?.voice?.channel;
+  if (!vc || vc.id !== state.channelId) return reply(`ادخل إلى <#${state.channelId}> أولاً لتتحكم بالموسيقى 🎧`);
+
+  switch (action) {
+    case 'toggle': {
+      if (state.player.state.status === AudioPlayerStatus.Paused) {
+        state.player.unpause();
+        return reply('▶️ تم استئناف التشغيل.');
+      }
+      state.player.pause();
+      return reply('⏸️ تم إيقاف الموسيقى مؤقتاً.');
+    }
+    case 'skip': {
+      const title = state.current.title;
+      state.skipFlag = true;
+      state.player.stop(true);
+      return reply(`⏭️ تم تخطي **${cut(title, 100)}**.`);
+    }
+    case 'stop': {
+      destroyState(state);
+      return reply('⏹️ تم الإيقاف والخروج من القناة الصوتية. 👋');
+    }
+    case 'loop': {
+      state.loop = state.loop === 'off' ? 'song' : state.loop === 'song' ? 'queue' : 'off';
+      const label = { off: 'متوقف ➡️', song: 'تكرار الأغنية 🔂', queue: 'تكرار القائمة 🔁' }[state.loop];
+      return reply(`التكرار: **${label}**`);
+    }
+    case 'shuffle': {
+      if (state.queue.length < 2) return reply('أحتاج أغنيتين على الأقل في الطابور لأخلطه.');
+      for (let i = state.queue.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [state.queue[i], state.queue[j]] = [state.queue[j], state.queue[i]];
+      }
+      return reply('🔀 تم خلط ترتيب الطابور.');
+    }
+    case 'queue': {
+      if (!state.queue.length) return reply('لا توجد أغانٍ قادمة في الطابور.');
+      const lines = state.queue
+        .slice(0, 10)
+        .map((t, i) => `**${i + 1}.** ${cut(t.title, 70)} — *${cut(t.artist, 40)}*`);
+      if (state.queue.length > 10) lines.push(`… و **${state.queue.length - 10}** أغنية أخرى`);
+      return reply(`📜 **القادم:**\n${lines.join('\n')}`);
+    }
+    default:
+      return reply('هذا الزر غير معروف.');
+  }
+}
+
 client.on('interactionCreate', async (interaction) => {
+  if (interaction.isButton() && interaction.customId.startsWith('ctl:')) {
+    return handleControlButton(interaction).catch((e) => console.error('control button:', e));
+  }
   if (!interaction.isChatInputCommand()) return;
 
   const name = interaction.commandName;
@@ -842,6 +926,20 @@ client.on('interactionCreate', async (interaction) => {
 client.once('clientReady', async () => {
   console.log(`✅ ${client.user.tag} يعمل الآن في ${client.guilds.cache.size} سيرفر.`);
   client.user.setActivity('🎵 /مساعدة', { type: 2 });
+
+  // تحديث yt-dlp تلقائياً عند التشغيل ثم كل 12 ساعة، لأن YouTube يغيّر حمايته باستمرار
+  const updateYtdlp = () => {
+    const isTermux = (process.env.PREFIX || '').includes('com.termux');
+    const [bin, args] = isTermux
+      ? ['sh', ['-c', 'pkg install -y python-yt-dlp']]
+      : [YTDLP, ['-U']];
+    execFile(bin, args, { timeout: 180_000 }, (err, stdout) => {
+      if (err) return console.warn('تعذّر تحديث yt-dlp الآن:', lastLine(err.message));
+      console.log('✅ فحص تحديث yt-dlp:', lastLine(stdout) || 'تم');
+    });
+  };
+  updateYtdlp();
+  setInterval(updateYtdlp, 12 * 60 * 60 * 1000).unref();
   try {
     await registerSlashCommands(client.user.id);
     console.log('✅ تم تسجيل أوامر / بنجاح.');
